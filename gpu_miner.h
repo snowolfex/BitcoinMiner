@@ -30,9 +30,21 @@
 
 class GpuMiner {
 public:
+    static constexpr uint32_t MaxBatch = 65536;
+
     struct Device {
         std::wstring name;
         unsigned index;
+    };
+
+    struct Hit {
+        uint32_t nonce;
+        stratum::Hash hash;
+    };
+
+    struct ScanResult {
+        stratum::Hash best{};
+        std::vector<Hit> hits;
     };
 
     static std::vector<Device> devices() {
@@ -76,21 +88,26 @@ public:
 
     std::vector<stratum::Hash> hash(const std::array<uint8_t, 80>& header,
                                     uint32_t firstNonce, uint32_t count) {
+        std::vector<stratum::Hash> out;
+        hash(header, firstNonce, count, out);
+        return out;
+    }
+
+    void hash(const std::array<uint8_t, 80>& header,
+              uint32_t firstNonce, uint32_t count, std::vector<stratum::Hash>& out) {
         if (count == 0)
             throw std::invalid_argument("GPU hash batch must not be empty");
         if (count > maxBatch)
-            throw std::invalid_argument("GPU hash batch exceeds 4096 candidates");
+            throw std::invalid_argument("GPU hash batch exceeds 65536 candidates");
         if (count - 1 > std::numeric_limits<uint32_t>::max() - firstNonce)
             throw std::invalid_argument("GPU nonce range would wrap uint32_t");
 
-        struct Constants {
-            uint32_t words[20];
-            uint32_t firstNonce;
-            uint32_t count;
-            uint32_t padding[2];
-        } constants{};
-        for (size_t i = 0; i < header.size(); ++i)
-            constants.words[i / 4] |= static_cast<uint32_t>(header[i]) << ((i % 4) * 8);
+        Constants constants{};
+        Sha256d80Context hashContext{};
+        initSha256d80Context(header.data(), hashContext);
+        std::memcpy(constants.midstate, hashContext.midstate, sizeof(constants.midstate));
+        for (size_t i = 0; i < sizeof(hashContext.tail); ++i)
+            constants.tail[i / 4] |= static_cast<uint32_t>(hashContext.tail[i]) << ((i % 4) * 8);
         constants.firstNonce = firstNonce;
         constants.count = count;
 
@@ -106,21 +123,40 @@ public:
         context_->CSSetUnorderedAccessViews(0, 1, &nullView, nullptr);
         ID3D11Buffer* nullBuffer = nullptr;
         context_->CSSetConstantBuffers(0, 1, &nullBuffer);
-        context_->CopyResource(readback_.Get(), output_.Get());
+        D3D11_BOX resultRange{0, 0, 0, count * 32, 1, 1};
+        context_->CopySubresourceRegion(readback_.Get(), 0, 0, 0, 0, output_.Get(), 0, &resultRange);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
         checkHr(context_->Map(readback_.Get(), 0, D3D11_MAP_READ, 0, &mapped), "ID3D11DeviceContext::Map");
-        std::vector<stratum::Hash> result(count);
+        out.resize(count);
         const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
         for (uint32_t i = 0; i < count; ++i)
-            std::memcpy(result[i].data(), bytes + static_cast<size_t>(i) * 32, 32);
+            std::memcpy(out[i].data(), bytes + static_cast<size_t>(i) * 32, 32);
         context_->Unmap(readback_.Get(), 0);
-        return result;
+    }
+
+    ScanResult scan(const std::array<uint8_t, 80>& header, uint32_t firstNonce, uint32_t count,
+                    const stratum::Hash& shareTarget, const stratum::Hash& networkTarget) {
+        if (count == 0 || count > maxBatch || count - 1 > std::numeric_limits<uint32_t>::max() - firstNonce)
+            throw std::invalid_argument("Invalid GPU scan nonce range");
+        return scanRange(header, firstNonce, count, std::max(shareTarget, networkTarget));
     }
 
 private:
-    static constexpr uint32_t maxBatch = 4096;
+    static constexpr uint32_t maxBatch = MaxBatch;
     static constexpr uint32_t threadsPerGroup = 64;
+    static constexpr uint32_t hitCapacity = 128;
+    static constexpr uint32_t resultWords = 10 + hitCapacity * 9;
+    static constexpr uint32_t maxGroups = (maxBatch + threadsPerGroup - 1) / threadsPerGroup;
+
+    struct Constants {
+        uint32_t midstate[8];
+        uint32_t tail[4];
+        uint32_t firstNonce;
+        uint32_t count;
+        uint32_t padding[2];
+        uint32_t target[8];
+    };
 
     struct Adapter {
         Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -134,10 +170,15 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> shader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> scanShader_;
+    Microsoft::WRL::ComPtr<ID3D11ComputeShader> reduceShader_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> constants_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> output_;
     Microsoft::WRL::ComPtr<ID3D11Buffer> readback_;
     Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> outputView_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> scanOutput_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> scanReadback_;
+    Microsoft::WRL::ComPtr<ID3D11UnorderedAccessView> scanOutputView_;
     D3D_FEATURE_LEVEL featureLevel_ = D3D_FEATURE_LEVEL_9_1;
 
     static std::string hresultText(HRESULT hr) {
@@ -191,16 +232,90 @@ private:
         return result;
     }
 
+    ScanResult scanRange(const std::array<uint8_t, 80>& header, uint32_t firstNonce, uint32_t count,
+                         const stratum::Hash& target) {
+        Constants constants{};
+        Sha256d80Context hashContext{};
+        initSha256d80Context(header.data(), hashContext);
+        std::memcpy(constants.midstate, hashContext.midstate, sizeof(constants.midstate));
+        for (size_t i = 0; i < sizeof(hashContext.tail); ++i)
+            constants.tail[i / 4] |= static_cast<uint32_t>(hashContext.tail[i]) << ((i % 4) * 8);
+        constants.firstNonce = firstNonce;
+        constants.count = count;
+        for (size_t i = 0; i < target.size(); ++i)
+            constants.target[i / 4] |= static_cast<uint32_t>(target[i]) << (24 - (i % 4) * 8);
+
+        context_->UpdateSubresource(constants_.Get(), 0, nullptr, &constants, 0, 0);
+        const UINT zero[4] = {};
+        context_->ClearUnorderedAccessViewUint(scanOutputView_.Get(), zero);
+        ID3D11Buffer* constantBuffer = constants_.Get();
+        ID3D11UnorderedAccessView* output = scanOutputView_.Get();
+        context_->CSSetConstantBuffers(0, 1, &constantBuffer);
+        context_->CSSetUnorderedAccessViews(0, 1, &output, nullptr);
+        context_->CSSetShader(scanShader_.Get(), nullptr, 0);
+        context_->Dispatch((count + threadsPerGroup - 1) / threadsPerGroup, 1, 1);
+        context_->CSSetShader(reduceShader_.Get(), nullptr, 0);
+        context_->Dispatch(1, 1, 1);
+        context_->CSSetShader(nullptr, nullptr, 0);
+        ID3D11UnorderedAccessView* nullView = nullptr;
+        context_->CSSetUnorderedAccessViews(0, 1, &nullView, nullptr);
+        ID3D11Buffer* nullBuffer = nullptr;
+        context_->CSSetConstantBuffers(0, 1, &nullBuffer);
+        D3D11_BOX range{0, 0, 0, static_cast<UINT>(resultWords * sizeof(uint32_t)), 1, 1};
+        context_->CopySubresourceRegion(scanReadback_.Get(), 0, 0, 0, 0, scanOutput_.Get(), 0, &range);
+
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        checkHr(context_->Map(scanReadback_.Get(), 0, D3D11_MAP_READ, 0, &mapped), "GPU scan readback");
+        std::array<uint32_t, resultWords> words{};
+        std::memcpy(words.data(), mapped.pData, words.size() * sizeof(uint32_t));
+        context_->Unmap(scanReadback_.Get(), 0);
+
+        uint32_t hitCount = words[0];
+        if (hitCount > count) throw std::runtime_error("GPU scan returned an invalid candidate count");
+        if (hitCount > hitCapacity) {
+            uint32_t leftCount = count / 2;
+            auto left = scanRange(header, firstNonce, leftCount, target);
+            auto right = scanRange(header, firstNonce + leftCount, count - leftCount, target);
+            left.best = std::min(left.best, right.best);
+            left.hits.insert(left.hits.end(), right.hits.begin(), right.hits.end());
+            return left;
+        }
+
+        ScanResult result;
+        uint32_t bestNonce = words[1];
+        if (bestNonce < firstNonce || static_cast<uint64_t>(bestNonce) >= static_cast<uint64_t>(firstNonce) + count)
+            throw std::runtime_error("GPU scan returned a best nonce outside its batch");
+        std::memcpy(result.best.data(), words.data() + 2, result.best.size());
+        if (result.best != cpuReversed(header, bestNonce))
+            throw std::runtime_error("GPU best hash failed CPU verification; mining stopped");
+        result.hits.reserve(hitCount);
+        for (uint32_t i = 0; i < hitCount; ++i) {
+            size_t offset = 10 + static_cast<size_t>(i) * 9;
+            Hit hit{};
+            hit.nonce = words[offset];
+            if (hit.nonce < firstNonce || static_cast<uint64_t>(hit.nonce) >= static_cast<uint64_t>(firstNonce) + count)
+                throw std::runtime_error("GPU scan returned a candidate outside its batch");
+            std::memcpy(hit.hash.data(), words.data() + offset + 1, hit.hash.size());
+            result.hits.push_back(hit);
+        }
+        return result;
+    }
+
     void compileShader() {
         static const char source[] = R"hlsl(
 cbuffer Params : register(b0) {
-    uint4 Header[5];
+    uint4 Midstate[2];
+    uint4 Tail;
     uint FirstNonce;
     uint Count;
     uint Padding0;
     uint Padding1;
+    uint4 Target[2];
 };
 RWStructuredBuffer<uint> Output : register(u0);
+groupshared uint SharedHash[512];
+groupshared uint SharedNonce[64];
+groupshared uint SharedValid[64];
 static const uint K[64] = {
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -235,47 +350,149 @@ void Compress(inout uint H[8], uint B[16]) {
     H[4]+=e; H[5]+=f; H[6]+=g; H[7]+=h;
 }
 uint Swap(uint x) { return ((x & 0x000000ff) << 24) | ((x & 0x0000ff00) << 8) | ((x & 0x00ff0000) >> 8) | ((x & 0xff000000) >> 24); }
-[numthreads(64,1,1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    if (id.x >= Count) return;
-    uint H[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+void HashNonce(uint nonce, out uint J[8]) {
+    uint H[8];
+    [unroll] for (uint i = 0; i < 8; ++i) H[i] = Midstate[i >> 2][i & 3];
     uint B[16];
-    [unroll] for (uint i = 0; i < 16; ++i) B[i] = Swap(Header[i >> 2][i & 3]);
-    Compress(H, B);
-    B[0]=Swap(Header[4][0]); B[1]=Swap(Header[4][1]); B[2]=Swap(Header[4][2]);
-    B[3]=Swap(FirstNonce + id.x); B[4]=0x80000000;
+    B[0]=Swap(Tail[0]); B[1]=Swap(Tail[1]); B[2]=Swap(Tail[2]);
+    B[3]=Swap(nonce); B[4]=0x80000000;
     [unroll] for (uint i = 5; i < 15; ++i) B[i]=0;
     B[15]=640;
     Compress(H, B);
     [unroll] for (uint i = 0; i < 16; ++i) B[i]=0;
     [unroll] for (uint i = 0; i < 8; ++i) B[i]=H[i];
     B[8]=0x80000000; B[15]=256;
-    uint J[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    J[0]=0x6a09e667; J[1]=0xbb67ae85; J[2]=0x3c6ef372; J[3]=0xa54ff53a;
+    J[4]=0x510e527f; J[5]=0x9b05688c; J[6]=0x1f83d9ab; J[7]=0x5be0cd19;
     Compress(J, B);
+}
+[numthreads(64,1,1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= Count) return;
+    uint J[8];
+    HashNonce(FirstNonce + id.x, J);
     uint base = id.x * 8;
     [unroll] for (uint i = 0; i < 8; ++i) Output[base + i] = J[7 - i];
 }
-)hlsl";
-        Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
-        Microsoft::WRL::ComPtr<ID3DBlob> diagnostics;
-        HRESULT hr = D3DCompile(source, sizeof(source) - 1, "gpu_miner.hlsl", nullptr, nullptr,
-                                "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                                bytecode.GetAddressOf(), diagnostics.GetAddressOf());
-        if (FAILED(hr)) {
-            std::string message = "D3DCompile(cs_5_0) failed (" + hresultText(hr) + ")";
-            if (diagnostics && diagnostics->GetBufferPointer())
-                message += ": " + std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
-                                               diagnostics->GetBufferSize());
-            throw std::runtime_error(message);
+bool AtOrBelowTarget(uint J[8]) {
+    [unroll] for (uint i = 0; i < 8; ++i) {
+        uint word = Swap(J[7 - i]);
+        uint limit = Target[i >> 2][i & 3];
+        if (word < limit) return true;
+        if (word > limit) return false;
+    }
+    return true;
+}
+bool SharedLess(uint a, uint b) {
+    [unroll] for (uint i = 0; i < 8; ++i) {
+        uint x = Swap(SharedHash[a * 8 + i]);
+        uint y = Swap(SharedHash[b * 8 + i]);
+        if (x < y) return true;
+        if (x > y) return false;
+    }
+    return false;
+}
+void ReduceShared(uint lane) {
+    GroupMemoryBarrierWithGroupSync();
+    [unroll] for (uint step = 32; step > 0; step >>= 1) {
+        if (lane < step) {
+            uint other = lane + step;
+            if (SharedValid[other] != 0) {
+                bool take = SharedValid[lane] == 0;
+                if (!take) take = SharedLess(other, lane);
+                if (take) {
+                    [unroll] for (uint i = 0; i < 8; ++i)
+                        SharedHash[lane * 8 + i] = SharedHash[other * 8 + i];
+                    SharedNonce[lane] = SharedNonce[other];
+                    SharedValid[lane] = 1;
+                }
+            }
         }
-        checkHr(device_->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(),
-                                             nullptr, shader_.GetAddressOf()),
-                "ID3D11Device::CreateComputeShader");
+        GroupMemoryBarrierWithGroupSync();
+    }
+}
+[numthreads(64,1,1)]
+void scan(uint3 id : SV_DispatchThreadID, uint3 group : SV_GroupID, uint lane : SV_GroupIndex) {
+    bool valid = id.x < Count;
+    SharedValid[lane] = valid ? 1 : 0;
+    if (valid) {
+        uint J[8];
+        uint nonce = FirstNonce + id.x;
+        HashNonce(nonce, J);
+        SharedNonce[lane] = nonce;
+        [unroll] for (uint i = 0; i < 8; ++i) SharedHash[lane * 8 + i] = J[7 - i];
+        if (AtOrBelowTarget(J)) {
+            uint slot;
+            InterlockedAdd(Output[0], 1, slot);
+            if (slot < 128) {
+                uint offset = 10 + slot * 9;
+                Output[offset] = nonce;
+                [unroll] for (uint i = 0; i < 8; ++i) Output[offset + 1 + i] = J[7 - i];
+            }
+        }
+    }
+    ReduceShared(lane);
+    if (lane == 0) {
+        uint offset = 10 + 128 * 9 + group.x * 9;
+        Output[offset] = SharedNonce[0];
+        [unroll] for (uint i = 0; i < 8; ++i) Output[offset + 1 + i] = SharedHash[i];
+    }
+}
+[numthreads(64,1,1)]
+void reduce(uint lane : SV_GroupIndex) {
+    SharedValid[lane] = 0;
+    uint groups = (Count + 63) / 64;
+    for (uint group = lane; group < groups; group += 64) {
+        uint offset = 10 + 128 * 9 + group * 9;
+        uint candidate[8];
+        [unroll] for (uint i = 0; i < 8; ++i) candidate[i] = Output[offset + 1 + i];
+        bool smaller = SharedValid[lane] == 0;
+        if (!smaller) {
+            [unroll] for (uint i = 0; i < 8; ++i) {
+                uint x = Swap(candidate[i]);
+                uint y = Swap(SharedHash[lane * 8 + i]);
+                if (x < y) { smaller = true; break; }
+                if (x > y) break;
+            }
+        }
+        if (smaller) {
+            SharedNonce[lane] = Output[offset];
+            [unroll] for (uint i = 0; i < 8; ++i) SharedHash[lane * 8 + i] = candidate[i];
+            SharedValid[lane] = 1;
+        }
+    }
+    ReduceShared(lane);
+    if (lane == 0) {
+        Output[1] = SharedNonce[0];
+        [unroll] for (uint i = 0; i < 8; ++i) Output[2 + i] = SharedHash[i];
+    }
+}
+)hlsl";
+        auto compile = [&](const char* entry, Microsoft::WRL::ComPtr<ID3D11ComputeShader>& shader) {
+            Microsoft::WRL::ComPtr<ID3DBlob> bytecode;
+            Microsoft::WRL::ComPtr<ID3DBlob> diagnostics;
+            HRESULT hr = D3DCompile(source, sizeof(source) - 1, "gpu_miner.hlsl", nullptr, nullptr,
+                                    entry, "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
+                                    bytecode.GetAddressOf(), diagnostics.GetAddressOf());
+            if (FAILED(hr)) {
+                std::string message = std::string("D3DCompile(") + entry + ") failed (" + hresultText(hr) + ")";
+                if (diagnostics && diagnostics->GetBufferPointer())
+                    message += ": " + std::string(static_cast<const char*>(diagnostics->GetBufferPointer()),
+                                                   diagnostics->GetBufferSize());
+                throw std::runtime_error(message);
+            }
+            checkHr(device_->CreateComputeShader(bytecode->GetBufferPointer(), bytecode->GetBufferSize(),
+                                                 nullptr, shader.GetAddressOf()),
+                    "ID3D11Device::CreateComputeShader");
+        };
+        compile("main", shader_);
+        compile("scan", scanShader_);
+        compile("reduce", reduceShader_);
     }
 
     void createBuffers() {
         D3D11_BUFFER_DESC desc{};
-        desc.ByteWidth = sizeof(uint32_t) * 24;
+        desc.ByteWidth = sizeof(Constants);
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
         checkHr(device_->CreateBuffer(&desc, nullptr, constants_.GetAddressOf()),
@@ -304,6 +521,25 @@ void main(uint3 id : SV_DispatchThreadID) {
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
         checkHr(device_->CreateBuffer(&desc, nullptr, readback_.GetAddressOf()),
                 "CreateBuffer(readback)");
+
+        desc = {};
+        desc.ByteWidth = (resultWords + maxGroups * 9) * sizeof(uint32_t);
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        desc.StructureByteStride = sizeof(uint32_t);
+        checkHr(device_->CreateBuffer(&desc, nullptr, scanOutput_.GetAddressOf()),
+                "CreateBuffer(scan output)");
+        viewDesc.Buffer.NumElements = resultWords + maxGroups * 9;
+        checkHr(device_->CreateUnorderedAccessView(scanOutput_.Get(), &viewDesc,
+                                                   scanOutputView_.GetAddressOf()),
+                "CreateUnorderedAccessView(scan output)");
+        desc = {};
+        desc.ByteWidth = resultWords * sizeof(uint32_t);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        checkHr(device_->CreateBuffer(&desc, nullptr, scanReadback_.GetAddressOf()),
+                "CreateBuffer(scan readback)");
     }
 
     static stratum::Hash cpuReversed(const std::array<uint8_t, 80>& header, uint32_t nonce) {
@@ -361,5 +597,29 @@ void main(uint3 id : SV_DispatchThreadID) {
         for (uint32_t i = 0; i < 7; ++i)
             if (results[i] != cpuReversed(diverse, start + i))
                 throw std::runtime_error("DirectCompute SHA256d diverse-vector self-test failed");
+
+        stratum::Hash target{};
+        std::copy(std::begin(expected), std::end(expected), target.begin());
+        const auto genesisScan = scan(genesis, 2083236893U, 1, target, target);
+        if (genesisScan.best != target || genesisScan.hits.size() != 1 ||
+            genesisScan.hits[0].nonce != 2083236893U || genesisScan.hits[0].hash != target)
+            throw std::runtime_error("DirectCompute filtered genesis self-test failed");
+        target.fill(0xff);
+        const auto diverseScan = scan(diverse, start, 7, target, target);
+        if (diverseScan.hits.size() != results.size())
+            throw std::runtime_error("DirectCompute filtered candidate self-test failed");
+        stratum::Hash best = results[0];
+        std::array<bool, 7> seen{};
+        for (const auto& hit : diverseScan.hits) {
+            if (hit.nonce < start || hit.nonce >= start + results.size() ||
+                hit.hash != results[hit.nonce - start])
+                throw std::runtime_error("DirectCompute filtered candidate self-test failed");
+            if (seen[hit.nonce - start])
+                throw std::runtime_error("DirectCompute returned a duplicate candidate");
+            seen[hit.nonce - start] = true;
+            best = std::min(best, hit.hash);
+        }
+        if (diverseScan.best != best)
+            throw std::runtime_error("DirectCompute filtered best-hash self-test failed");
     }
 };

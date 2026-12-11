@@ -116,6 +116,17 @@ int main() {
         parseReceiveAddress(L" \r\n" + receive + L"\t\u00a0").address, receive);
     check("Electrum request extracts address",
         parseReceiveAddress(L"bitcoin:" + receive + L"?amount=0.1&message=Mining").address, receive);
+    check("unexpired request extracts address",
+        parseReceiveAddress(L"bitcoin:" + receive + L"?time=1&exp=18446744073709551615").address, receive);
+    check("non-expiring request extracts address",
+        parseReceiveAddress(L"bitcoin:" + receive + L"?time=1&exp=0").address, receive);
+    for (const auto& query : {L"?time=1&exp=60", L"?exp=60",
+                              L"?time=1&exp=18446744073709551616", L"?time=1&exp=1&exp=0"}) {
+        if (parseReceiveAddress(L"bitcoin:" + receive + query).valid) {
+            printf("[FAIL] expired or invalid request rejected\n");
+            ++g_fail;
+        }
+    }
     check("uppercase scheme / address canonicalized",
         parseReceiveAddress(L"BITCOIN:BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4").address, receive);
     check("percent encoded address",

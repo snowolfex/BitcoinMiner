@@ -127,4 +127,28 @@ inline void graph(Graphics& g, RECT bounds, const std::deque<double>& samples, C
     Pen trace(color(accent), 2);
     g.DrawLines(&trace, points.data(), static_cast<INT>(points.size()));
 }
+
+inline void historyGraph(Graphics& g, RECT bounds, const std::vector<double>& values, COLORREF accent) {
+    RectF r = rect(bounds);
+    Pen grid(Color(255, 36, 48, 69), 1);
+    for (int i = 1; i <= 3; ++i) {
+        REAL y = r.Y + r.Height * i / 4;
+        g.DrawLine(&grid, r.X, y, r.GetRight(), y);
+    }
+    double peak = 1;
+    for (double value : values) if (std::isfinite(value)) peak = std::max(peak, value);
+    Pen trace(color(accent), 2);
+    SolidBrush point(color(accent));
+    bool previousValid = false;
+    PointF previous;
+    for (size_t i = 0; i < values.size(); ++i) {
+        if (!std::isfinite(values[i])) { previousValid = false; continue; }
+        PointF current(r.X + r.Width * static_cast<REAL>(i) / std::max<size_t>(1, values.size() - 1),
+            r.GetBottom() - static_cast<REAL>(values[i] / peak) * (r.Height - 4) - 2);
+        if (previousValid) g.DrawLine(&trace, previous, current);
+        else g.FillEllipse(&point, current.X - 2, current.Y - 2, 4.0f, 4.0f);
+        previous = current;
+        previousValid = true;
+    }
+}
 }

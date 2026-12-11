@@ -7,3 +7,11 @@
 *.ilk
 *.exp
 *.lib
+
+# Local mining measurements
+mining-history/
+
+# Isolated candidate instance and downloaded public header data
+preview/
+winning-history.sqlite*
+winning-headers.bin

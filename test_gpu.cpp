@@ -54,6 +54,29 @@ void verifyBatch(GpuMiner& miner, const std::array<uint8_t, 80>& header,
             throw std::runtime_error("GPU/CPU mismatch at nonce " + std::to_string(firstNonce + i));
 }
 
+void verifyScan(GpuMiner& miner, const std::array<uint8_t, 80>& header,
+                uint32_t firstNonce, uint32_t count,
+                const stratum::Hash& shareTarget, const stratum::Hash& networkTarget) {
+    auto result = miner.scan(header, firstNonce, count, shareTarget, networkTarget);
+    std::sort(result.hits.begin(), result.hits.end(),
+        [](const GpuMiner::Hit& a, const GpuMiner::Hit& b) { return a.nonce < b.nonce; });
+    stratum::Hash best{};
+    best.fill(0xff);
+    size_t hitIndex = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        auto hash = cpuHash(header, firstNonce + i);
+        best = std::min(best, hash);
+        if (hash <= shareTarget || hash <= networkTarget) {
+            require(hitIndex < result.hits.size(), "GPU scan omitted a qualifying hash");
+            require(result.hits[hitIndex].nonce == firstNonce + i &&
+                    result.hits[hitIndex].hash == hash, "GPU scan returned an incorrect candidate");
+            ++hitIndex;
+        }
+    }
+    require(hitIndex == result.hits.size(), "GPU scan returned an extra or duplicate candidate");
+    require(result.best == best, "GPU scan returned the wrong best hash");
+}
+
 uint64_t hashChecksumOne(const stratum::Hash& hash, uint64_t seed) {
     for (uint8_t byte : hash) seed = seed * 131 + byte;
     return seed;
@@ -65,8 +88,8 @@ uint64_t hashChecksum(const std::vector<stratum::Hash>& hashes, uint64_t seed = 
 }
 
 void benchmark(GpuMiner& miner, const std::array<uint8_t, 80>& header) {
-    constexpr uint32_t batchSize = 2048;
-    constexpr uint32_t candidateCount = 16384;
+    constexpr uint32_t batchSize = 4096;
+    constexpr uint32_t candidateCount = 1048576;
     constexpr uint32_t firstNonce = 0x31415000U;
     uint64_t gpuChecksum = 0;
     uint64_t cpuChecksum = 0;
@@ -95,7 +118,7 @@ void benchmark(GpuMiner& miner, const std::array<uint8_t, 80>& header) {
     const double cpuSeconds = std::chrono::duration<double>(cpuEnd - cpuStart).count();
     std::cout << std::fixed << std::setprecision(0)
               << "Bounded SHA256d benchmark (" << candidateCount
-              << " hashes, GPU batch 2048; warm-up excluded):\n"
+              << " hashes, GPU batch 4096; warm-up excluded):\n"
               << "  GPU: " << candidateCount / gpuSeconds << " hashes/sec ("
               << gpuSeconds * 1000.0 << " ms)\n"
               << "  CPU: " << candidateCount / cpuSeconds << " hashes/sec ("
@@ -122,10 +145,8 @@ int main() {
             std::wcout << L"  [" << device.index << L"] " << device.name << L'\n';
 
         auto selected = available.begin();
-        const auto nvidia = std::find_if(available.begin(), available.end(), [](const GpuMiner::Device& d) {
-            return d.name.find(L"NVIDIA") != std::wstring::npos;
-        });
-        if (nvidia != available.end()) selected = nvidia;
+        for (auto it = available.begin(); it != available.end(); ++it)
+            if (it->name.find(L"NVIDIA") != std::wstring::npos) selected = it;
         std::wcout << L"Testing adapter [" << selected->index << L"] " << selected->name << L'\n';
         GpuMiner miner(selected->index);
 
@@ -151,13 +172,39 @@ int main() {
         verifyBatch(miner, randomHeader, 0xfffffffeU, 1);
         verifyBatch(miner, randomHeader, 0x12345678U, 257);
         verifyBatch(miner, randomHeader, 0x87654321U, 2048);
-        verifyBatch(miner, randomHeader, 0xfffff000U, 4096);
-        std::cout << "CPU/GPU deterministic batches (1, 257, 2048, 4096) passed\n";
+        verifyBatch(miner, randomHeader, 0xfffe0000U, 8192);
+        verifyBatch(miner, randomHeader, 0x01230000U, GpuMiner::MaxBatch);
+        for (size_t position : {size_t(0), size_t(63), size_t(64), size_t(75)}) {
+            auto changed = randomHeader;
+            changed[position] ^= 0x80;
+            verifyBatch(miner, changed, 0x12345678U, 65);
+            verifyBatch(miner, randomHeader, 0x12345678U, 65);
+        }
+        std::cout << "CPU/GPU deterministic, changed-header and maximum batches passed\n";
+
+        stratum::Hash none{}, all{};
+        all.fill(0xff);
+        const auto boundary = cpuHash(randomHeader, 0x12345678U + 64);
+        verifyScan(miner, randomHeader, 0x12345678U, 1, all, none);
+        verifyScan(miner, randomHeader, 0x12345678U, 63, none, none);
+        verifyScan(miner, randomHeader, 0x12345678U, 64, boundary, none);
+        verifyScan(miner, randomHeader, 0x12345678U, 65, none, boundary);
+        verifyScan(miner, randomHeader, 0x12345678U, 257, all, none);
+        verifyScan(miner, randomHeader, 0x01230000U, GpuMiner::MaxBatch, none, none);
+        verifyScan(miner, genesis, 2083236893U, 1, cpuHash(genesis, 2083236893U), none);
+        verifyScan(miner, randomHeader, 0xffffffffU, 1, all, none);
+        requireThrows([&] { (void)miner.scan(randomHeader, 0, 0, none, none); },
+                      "Empty GPU scan was not rejected");
+        requireThrows([&] { (void)miner.scan(randomHeader, 0, GpuMiner::MaxBatch + 1, none, none); },
+                      "Oversize GPU scan was not rejected");
+        requireThrows([&] { (void)miner.scan(randomHeader, 0xffffffffU, 2, none, none); },
+                      "Wrapping GPU scan was not rejected");
+        std::cout << "GPU-filtered candidates, target boundaries, overflow and best hashes passed\n";
         benchmark(miner, randomHeader);
 
         requireThrows([&] { (void)miner.hash(randomHeader, 0, 0); },
                       "Empty GPU batch was not rejected");
-        requireThrows([&] { (void)miner.hash(randomHeader, 0, 4097); },
+        requireThrows([&] { (void)miner.hash(randomHeader, 0, GpuMiner::MaxBatch + 1); },
                       "Oversize GPU batch was not rejected");
         requireThrows([&] { (void)miner.hash(randomHeader, 0xffffffffU, 2); },
                       "Wrapping nonce range was not rejected");
