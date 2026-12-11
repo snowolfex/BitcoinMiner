@@ -1,0 +1,6 @@
+# Local nonce registry used by BitcoinMiner
+# Decimal nonce values that are known historical block-winning nonces.
+# The miner can avoid starting from these values when configured.
+# Add one uint32 nonce per line.
+2083236893
+2504433986
